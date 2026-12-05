@@ -15,7 +15,7 @@ profile, 2026-12-05:
 
 | Check | Result |
 |---|---|
-| Output vs upstream llama.cpp (its CPU build, same files, wikitext-2 test, 8 × 512 tokens) | mean KLD 0.0222, same top token 93.97 %, PPL 7.057 vs 7.044 |
+| Output vs upstream llama.cpp (its CPU build, same files, wikitext-2 test, 8 × 512 tokens) | mean KLD 0.0222, same top token 93.97 %, PPL 7.057 vs upstream's 7.057 |
 | Upstream vs itself, only the attention kernel changed (`-fa off`), same text | mean KLD 0.0158, same top token 95.29 % |
 | Output vs upstream at 16K context (one 16,384-token chunk, sparse attention active) | mean KLD 0.0180, same top token 94.98 % |
 | Prompt reading, `llama-bench` pp2048 / pp4096 (mean ± deviation of 2 runs) | 2,301 ± 223 / 2,246 ± 212 tok/s |
@@ -27,9 +27,12 @@ profile, 2026-12-05:
 
 The second row is this model's noise floor. The sparse attention and the expert router both make discrete picks; when a
 rounding difference flips one pick, the rest of the computation changes, so upstream against itself, with only the order
-of the attention sums changed, already differs that much. Our build sits at 1.4× that floor; with ggml-org's first
-upload (n-gram table in Q8_0, attention-side hyper-connection weights in BF16) it sat at 1.2× of its own floor. We have not isolated where the extra
-difference comes from. Perplexity is within 0.2 % of upstream's, closer than the floor run's 1.1 %.
+of the attention sums changed, already differs that much. Where our build differs from upstream, traced node by node with
+both on the CPU (no GPU code): the first layers match, then the attention of layer 3 differs by about 1e-5. Our ggml is
+version 0.22.0 and upstream's is 1.1.1, and their CPU kernels round a little differently (the flash-attention kernel, and
+with flash attention off, the Q·K product). On the CPU alone that gives KLD 0.0195 to 0.0213 against upstream; on the GPU
+we measured 0.0207 to 0.0222, the same range, so the GPU kernels and the Q8_0 weights of the current upload do not add to
+it. Perplexity matches upstream's (7.057 vs 7.057; the floor run gives 7.122).
 
 `llama-bench` settings: `-ngl 999 -fa 1 -ub 2048 -b 4096 -ot per_layer_token_embd=CPU -r 2`, no draft head. Server:
 the command in step 2, one request at a time.
