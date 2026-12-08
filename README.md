@@ -1,211 +1,149 @@
-# Biasi-ROCm — llama.cpp with custom HIP kernels for AMD Strix Halo (gfx1151)
+<h1 align="center">Biasi-ROCm</h1>
 
-Prebuilt binaries (see **Releases**) of **Biasi-ROCm**, a llama.cpp fork tuned for the Radeon 8060S iGPU in the Ryzen AI Max+ 395 ("Strix Halo", gfx1151). Binaries only, no source.
+<p align="center"><b>Qwen4-35B in Q8_0 on a Strix Halo laptop, fast.</b><br>
+Prebuilt llama.cpp with custom GPU kernels for the AMD Ryzen AI Max (gfx1151).</p>
 
-It runs the usual `llama-server` / `llama-bench` / `llama-perplexity`. The prefill and decode paths of the models below use custom kernels: MoE experts on WMMA, sparse attention (QSA), Gated DeltaNet, hyper-connections, fused norms, and an MTP speculative decoding path.
+<p align="center">
+<a href="https://github.com/ftoleedo/biasi/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ftoleedo/biasi?label=release&color=257de0"></a>
+<img alt="GPU: gfx1151" src="https://img.shields.io/badge/GPU-gfx1151-257de0">
+<img alt="ROCm 10.2" src="https://img.shields.io/badge/ROCm-10.2-257de0">
+<img alt="Linux x86_64" src="https://img.shields.io/badge/Linux-x86__64-257de0">
+</p>
 
-### Qwen4-35B-A3B (new in release 20261205, build `2a553ef88`)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/numbers-dark.svg">
+  <img alt="2,694 tokens/s reading a 12,000-token prompt; 75 tokens/s writing in one conversation; 105 tokens/s writing in three conversations added up; 296 ms to the first token of a 437-token prompt" src="assets/numbers-light.svg" width="100%">
+</picture>
 
-Qwen4-35B-A3B uses the same architecture code as Qwen3.8-Flash-Next (`qwen4exp`): Gated DeltaNet, sparse attention
-(QSA, 2,048 positions picked per query by an indexer), hyper-connections, 256 experts with 8 active per token, and an
-n-gram embedding table read a few rows per token. It runs on our HIP kernels.
+<p align="center"><sub>Qwen4-35B-A3B Q8_0 with the official draft head, on an ASUS ProArt PX13 (Ryzen AI Max+ 395, 128 GB). How we measured is <a href="#performance">below</a>.</sub></p>
 
-What we checked, with the files listed in step 1. Ryzen AI Max+ 395, Radeon 8060S, 128 GB, AC power, performance
-profile, 2026-12-05:
+## Install
 
-| Check | Result |
+```bash
+curl -fsSLO https://github.com/ftoleedo/biasi/releases/latest/download/install.sh
+bash install.sh --model      # leave out --model if you already have the files
+~/.local/bin/biasi-qwen4
+```
+
+Then open **http://127.0.0.1:8080**, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
+
+The installer needs no root. It checks your machine, installs in `~/.local/share/biasi`, gets the ROCm libraries from AMD (a 2.2 GB
+download, 0.6 GB installed), and confirms that the GPU answers. `--model` also downloads Qwen4-35B-A3B Q8_0 from
+[ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (52 GB) and checks every file.
+`bash install.sh --check` only checks the machine, and `bash install.sh --uninstall` removes everything except the models.
+
+<details>
+<summary><b>Install by hand</b></summary>
+
+1. Download `biasi-rocm-gfx1151-20261208.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/ftoleedo/biasi/releases/latest).
+   Run `sha256sum -c SHA256SUMS --ignore-missing`, then `tar xf biasi-rocm-gfx1151-20261208.tar.gz`.
+2. Get the ROCm 10.2.0 runtime for gfx1151 from
+   [AMD](https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-10.2.0.tar.gz), extract it, and set `ROCM_LIB` to its `lib` folder.
+3. Download the model at the revision we tested:
+
+   ```bash
+   hf download ggml-org/Qwen4-35B-A3B-GGUF --revision a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11 --include '*Q8_0*' --local-dir ~/models/Qwen4-35B-A3B-GGUF
+   ```
+4. Run `./biasi-qwen4.sh ~/models/Qwen4-35B-A3B-GGUF`.
+</details>
+
+### What you need
+
+| | |
 |---|---|
-| Output vs upstream llama.cpp (its CPU build, same files, wikitext-2 test, 8 × 512 tokens) | mean KLD 0.0222, same top token 93.97 %, PPL 7.057 vs upstream's 7.057 |
-| Upstream vs itself, only the attention kernel changed (`-fa off`), same text | mean KLD 0.0158, same top token 95.29 % |
-| Output vs upstream at 16K context (one 16,384-token chunk, sparse attention active) | mean KLD 0.0180, same top token 94.98 % |
-| Prompt reading, `llama-bench` pp2048 / pp4096 (mean ± deviation of 2 runs) | 2,301 ± 223 / 2,246 ± 212 tok/s |
-| Writing, `llama-bench` tg64 | 42.3 tok/s |
-| Same with 16K tokens already in the cache (pp4096 / tg64 at depth 16384) | 1,959 ± 167 / 39.6 tok/s |
-| Writing in the server, one conversation, temperature 0, prose / code: no draft | 45 / 46 tok/s |
-| Same with the MTP head (`--spec-draft-n-max 2`) | 62–64 / 60–63 tok/s, draft acceptance 50–58 % |
-| Qwen3.8-Flash-Next and Qwen3.6-35B-A3B with this build | every graph node gives the same bits as build `0f85dd90d` (release 20261013) in our node-by-node check (greedy decode and 4-token batches); Flash-Next speed 0.97× (pp4096) and 1.00× (tg64) of 20261013 |
+| **GPU** | Ryzen AI Max / Strix Halo (gfx1151). The binaries do not run on other GPUs. |
+| **Memory** | The server takes about 57 GB with the full 262,144-token cache. A smaller cache takes less: `biasi-qwen4 -c 65536`. |
+| **System** | Linux with glibc 2.43 or newer. We measured on CachyOS. On Ubuntu 26.04 we tested the installation and that the GPU answers, not the speed. |
 
-The second row is this model's noise floor. The sparse attention and the expert router both make discrete picks; when a
-rounding difference flips one pick, the rest of the computation changes, so upstream against itself, with only the order
-of the attention sums changed, already differs that much. Where our build differs from upstream, traced node by node with
-both on the CPU (no GPU code): the first layers match, then the attention of layer 3 differs by about 1e-5. Our ggml is
-version 0.22.0 and upstream's is 1.1.1, and their CPU kernels round a little differently (the flash-attention kernel, and
-with flash attention off, the Q·K product). On the CPU alone that gives KLD 0.0195 to 0.0213 against upstream; on the GPU
-we measured 0.0207 to 0.0222, the same range, so the GPU kernels and the Q8_0 weights of the current upload do not add to
-it. Perplexity matches upstream's (7.057 vs 7.057; the floor run gives 7.122).
+**GPU memory.** Linux lets the GPU use only part of the RAM by default. If the installer warns about it, add these kernel options and reboot (values
+for a 128 GB machine, the ones we use): `amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856`.
 
-`llama-bench` settings: `-ngl 999 -fa 1 -ub 2048 -b 4096 -ot per_layer_token_embd=CPU -r 2`, no draft head. Server:
-the command in step 2, one request at a time.
+## Performance
 
-**1. Download the model** from [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) at the
-revision we tested. ggml-org replaced its first upload on 2026-12-04 (our first tests used that single-file upload,
-with the n-gram table at Q8_0) and the repo is still changing, so pin the revision:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
+  <img alt="Bar chart of the table below: this release against the release of 2026-12-05" src="assets/speed-light.svg" width="100%">
+</picture>
+
+| | Release 2026-12-05 | This release | |
+|---|---:|---:|---:|
+| Reading a 12,000-token prompt, tok/s | 1,902 <sub>(1,829–2,027)</sub> | **2,694** <sub>(2,586–2,815)</sub> | 1.42× |
+| Reading a 44,000-token prompt, tok/s | 1,835 <sub>(1,720–1,944)</sub> | **2,554** <sub>(2,468–2,671)</sub> | 1.39× |
+| Reading 4,096 tokens on top of 131,072, tok/s † | 1,321 | **2,581** | 1.95× |
+| Writing, one conversation, temperature 0, tok/s | 67.7 <sub>(64.8–70.6)</sub> | **74.8** <sub>(74.4–75.1)</sub> | 1.10× |
+| Writing, one conversation, sampled, with tools and follow-ups, tok/s | 58.7 <sub>(55.7–61.7)</sub> | **64.0** <sub>(63.3–64.8)</sub> | 1.09× |
+| Writing, three conversations added up, tok/s | 62.4 <sub>(61.6–63.2)</sub> | **105.2** <sub>(99.3–111.1)</sub> | 1.69× |
+| First token, 76-token prompt | 226 ms <sub>(215–236)</sub> | **182 ms** <sub>(158–205)</sub> | 1.24× |
+| First token, 437-token prompt | 510 ms <sub>(486–535)</sub> | **296 ms** <sub>(283–308)</sub> | 1.73× |
+| First token, 3,536-token prompt | 1,812 ms <sub>(1,729–1,896)</sub> | **1,296 ms** <sub>(1,252–1,340)</sub> | 1.40× |
+
+Average of all runs, with the lowest and highest in parentheses. † `llama-bench`, one series of 2 repetitions without the draft head; the other rows are the server.
+
+**How we measured.** Both releases ran in the same session on 2026-12-08, in the order old, new, new, old, plugged in and on the performance profile.
+The new one was installed with `install.sh` and started with `biasi-qwen4`; the old one ran the command from its own README. The model files are the same
+public ones, except the draft head: the new release uses the one Qwen updated on 2026-12-07. Runs of the same release varied by up to 13 %, and by more in the
+shortest first-token test, so read small differences with care. Writing at temperature 0 is the total of 8 prompts (code, math, lists, translation, a story, shell, a question about a
+6,000-token document, reasoning), 2,639 tokens. Draft acceptance was 75 % (66 % before).
+
+**Without the draft head** (`llama-bench`, this release):
+
+| | empty | after 16,384 tokens | after 131,072 tokens |
+|---|---:|---:|---:|
+| Reading 4,096 tokens, tok/s | 3,229 | 3,098 | 2,581 |
+| Writing 64 tokens, tok/s | 46.2 | 44.4 | 42.7 |
+
+<details>
+<summary><b>The llama-bench command</b></summary>
 
 ```bash
-hf download ggml-org/Qwen4-35B-A3B-GGUF --revision d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e \
-  Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf \
-  mtp-Qwen4-35B-A3B-Q8_0.gguf mmproj-Qwen4-35B-A3B-Q8_0.gguf --local-dir ~/models/Qwen4-35B-A3B-GGUF
+LLAMA_QSA_POOL_F16=1 GGML_CUDA_BF16_CHUNK_MAX=95 GGML_CUDA_PP_MIN_N=64 GGML_CUDA_MOE_WMMA_MIN=64 \
+  biasi-bench -m Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf -ngl 999 -fa 1 -b 4096 -ub 4096 \
+  -ot per_layer_token_embd=CPU -t 4 -p 4096 -n 64 -d 0,16384,131072 -r 2
 ```
+</details>
 
-| File | Size (bytes) | SHA-256 |
-|---|---:|---|
-| `Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` | 10,948,032 | `b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97` |
-| `Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf` | 42,619,392,576 | `3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7` |
-| `Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf` | 6,373,625,248 | `1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d` |
-| `mtp-Qwen4-35B-A3B-Q8_0.gguf` (optional MTP draft head) | 2,006,806,176 | `665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4` |
-| `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (vision encoder, only for images) | 614,194,208 | `a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491` |
+**Qwen3.8-Flash-Next** (unsloth UD-IQ4_XS, `llama-bench`, no draft head): reading 1,429 tok/s, writing 32.0 tok/s. The previous release gave
+1,440 and 31.3 in the same session. Older numbers, including the October comparison with other engines, are in [HISTORY.md](HISTORY.md).
 
-**2. Start the server** (OpenAI-compatible). This is how we run it daily: three conversations sharing a 262,144-token
-cache, MTP drafting 2 tokens, images on:
+## Quality
 
-```bash
-./biasi-server.sh -m ~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf \
-  -md ~/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2 -ngld 99 \
-  --mmproj ~/models/Qwen4-35B-A3B-GGUF/mmproj-Qwen4-35B-A3B-Q8_0.gguf \
-  -ngl 999 -fa on -c 262144 --parallel 3 --kv-unified --ctx-checkpoints 8 -cram 6144 -b 4096 -ub 2048 -t 4 \
-  --jinja --chat-template-file examples/qwen4-35b.jinja \
-  --override-tensor per_layer_token_embd=CPU --host 127.0.0.1 --port 8080
-```
+The speed does not come from a smaller model: the weights are ggml-org's Q8_0 files, unchanged. We compare the output with the original llama.cpp running on the CPU, with the same files and text (wikitext-2).
 
-- `--override-tensor per_layer_token_embd=CPU` keeps the n-gram table (11.5 GB, IQ4_NL) in system memory, read from
-  the file mapping. The other ~37.5 GB go to the GPU.
-- `-md … --spec-type draft-mtp --spec-draft-n-max 2 -ngld 99` turns on the MTP head. 2 was faster than 3 for us: the
-  third drafted token was rarely accepted. Drop these four options to run without it.
-- Memory: this command took 50.2 GiB of GPU memory. The model accepts up to 1,048,576 tokens (`-c 1048576`); that took
-  84.5 GiB, which leaves little room on a 128 GB machine. Both measured with the first upload's files (BF16 vision
-  encoder and hyper-connection weights), which are a little larger on the GPU than the current ones.
-- `--mmproj …` is only needed for images. Send them as OpenAI `image_url` parts (we tested a `data:` URI). For grounding
-  tasks (boxes, points), llama.cpp warns that Qwen-VL encoders need at least 1024 image tokens: add
-  `--image-min-tokens 1024`.
-- `--chat-template-file examples/qwen4-35b.jinja` is the GGUF's own template with one change: it accepts the
-  `reasoning_effort` values OpenAI-style clients send (`medium` becomes `high`, `minimal` becomes `low`, `max` becomes
-  `xhigh`). The original accepts only `xhigh`, `high`, `low` and `off` and fails the request (HTTP 500) for the rest.
+| | KL divergence | Same most likely token | Perplexity, ours / original |
+|---|---:|---:|---:|
+| 8 chunks of 512 tokens | 0.0219 | 93.9 % | 7.034 / 7.044 |
+| One 16,384-token chunk | 0.0178 | 95.5 % | 3.933 / 3.930 |
+| *Original against itself, with another attention kernel, 8 × 512* | *0.0158* | *95.3 %* | |
 
-**3. Thinking.** The model thinks by default (effort `high`). Set it per request with `reasoning_effort`: `"xhigh"`,
-`"high"`, `"low"` or `"off"` (`"none"` also turns it off). The reasoning comes back in `reasoning_content`, the answer in
-`content`. We compared the server's prompt token IDs with Qwen's reference encoder on 23 test conversations (multi-turn,
-reasoning, tool results, a user typing a literal `<think>`): all 23 match. The server uses the sampling stored in the GGUF (temperature 1.0, top_p 0.95, top_k 20) unless the request
-sets its own.
+The last row is the noise floor of this model: its sparse attention and its expert router make yes-or-no choices, so a rounding difference already changes the output that much.
+
+## What changed since 2026-12-05
+
+- **Fixed: sampling with Qwen4.** With temperature above 0, the previous release could leave out tokens it should have considered: 6 % of the 20 most likely ones
+  were missing, worth 0.6 % of the probability on average and up to 18 %. Now 0.23 % are missing, worth 0.001 %. **If you use Qwen4 on the previous release, please update**, or set `LLAMA_HEAD_2STAGE=0` there.
+- **Fixed: two images of the same size in one message** were joined as if they were video frames, and the model saw a mixture.
+- **Faster reading**, most of all in long conversations, and a faster first token on prompts of a few hundred tokens.
+- **Faster writing** with several conversations at once, after an image, and in tool calls.
+- **An installer**, and `biasi-qwen4`, which starts the server with the settings we measured.
+
+## Using it
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "messages": [{"role": "user", "content": "What is 17*23?"}], "reasoning_effort": "off"}'
 ```
 
-**4. Tool calls.** Pass OpenAI-style `tools`. Calls come back in `tool_calls` with `finish_reason: "tool_calls"`.
+- **Thinking** is on by default. Set `reasoning_effort` per request: `xhigh`, `high`, `low` or `off`. `medium` counts as `high`. The reasoning comes back in `reasoning_content`.
+- **Tools**: send OpenAI-style `tools`; calls come back in `tool_calls`.
+- **Images**: send them as `image_url` parts.
+- **Options**: anything after the model folder goes to `llama-server`, for example `biasi-qwen4 ~/models/Qwen4-35B-A3B-GGUF --port 9000 --parallel 1`.
+- **Repeatable text**: at temperature 0, sending the same request again can give a different text, because the first token is computed in a faster way. `LLAMA_CKPT_TAIL_BACK=0 biasi-qwen4` turns that off.
+- **Other models**: `biasi-server -m model.gguf -ngl 999 -fa on -c 65536 --jinja` runs any GGUF that llama.cpp supports. `examples/models.ini` is a preset for switching between models.
 
-**5. Router.** `examples/models.ini` has a `[qwen4]` section with the settings above; edit its paths. To start with
-Qwen4 instead of Flash-Next, move `load-on-startup = true` from `[next]` to `[qwen4]` and pass `--models-default qwen4`.
-A request's `model` field switches between sections.
+## About this repository
 
-### Latest numbers (2026-10-12, build `0f85dd90d`, release 20261013)
+It has binaries only, no source code. Each release has the package, the installer and `SHA256SUMS`.
 
-These come from the build we run in production, published as release `biasi-rocm-gfx1151-20261013`. ASUS ProArt PX13 (Ryzen AI Max+ 395, Radeon 8060S, 128 GB), AC power, performance profile, server warm.
-
-**Several conversations at once** (Qwen3.8-Flash-Next UD-IQ4_XS, 8 slots, MTP; distinct ~3.5–4.5K-token prompts, 300
-tokens written each, all conversations start together; every engine measured in the same session, one at a time):
-
-| Engine | Writing, 1 conv. | 3 at once | 8 at once | Reading prompts, 1 conv. | Reading, 8 at once |
-|---|---:|---:|---:|---:|---:|
-| **Biasi-ROCm** | **52.5** | **76.5** | **105.2** | 1,307 | 1,114 |
-| gufo v0.11.0 (UD-Q4_K_XL) | 31.8 | 70.6 | 103.7 | 1,328 | 989 |
-| halogen 0.16.4 | 36.7 | 53.6 | 82.5 | 1,358 | 1,356 |
-| strata v0.1.43 | 49.2 | 70.7 | 75.7 | 1,088 | 838 |
-| llama.cpp ROCm (upstream) | 20.4 | 35.3 | 41.3 | 384 | 274 |
-
-Writing = tokens/s summed over all conversations, counted in real time while all of them are writing. Reading = prompt
-tokens ÷ time until the last conversation gets its first token (queueing included). halogen reads prompts one after
-another and turns MTP off with more than one request.
-
-**One long prompt, Flash-Next:**
-
-| Test | tok/s |
-|---|---:|
-| Server, one ~34K-token prompt (MTP on) | 1,528 |
-| Server, 19K-token prompt (production check) | 1,420–1,500 |
-| `llama-bench` pp4096 / pp16384 (no draft head) | 1,676 / 1,590 |
-| Writing, short prompt, MTP draft 3 | 61–63 |
-
-**What changed since the 20261009 release** (prompt reading, Flash-Next): scheduler no longer rebuilt on every request
-(2.5–3× on a 4K prompt with 8 slots), QSA top-k on unaligned batches, hyper-connection down-projection, MoE tiles,
-Gated DeltaNet "Y" form, prompt-table prefetch, and a fix for re-sent requests (they now wait for the slot that already
-holds the conversation instead of re-reading it). Prompt reading with one conversation went from 963 to 1,307 tok/s
-on the ruler above; writing speed is unchanged. The Gated DeltaNet change alters long outputs slightly (paired
-perplexity on wikitext not significantly different, KL 1.06× of the previous path; `GGML_HIP_GDN_FORM=wy` restores the
-old path).
-
-We publish the same-session, real-use ruler on purpose: measured "headline style" (repetitive text, each request's own
-speed summed, prompts read before timing starts), the same build shows 79 tok/s with one conversation and 223 with
-eight.
-
-### Release 20261009 (build `4b950e621`)
-
-| Model | Prefill (tok/s) | Decode | Decode with MTP |
-|---|---:|---:|---:|
-| Qwen3.8-Flash-Next (unsloth UD-IQ4_XS), ~8.5K prompt | 1602 | 29.7 | 50.5 |
-| Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL), ~7.6K prompt | 2884 | 63.5 | 93.6 |
-| gpt-oss-120b (MXFP4), ~7.4K prompt | 1392 | 51.2 | n/a |
-
-These were measured on an ASUS ProArt PX13 (128 GB) on AC power, performance profile, 2026-10-09. The Flash-Next row is the best of 5 sessions; session-to-session spread was ~10% for prefill. The full comparison against llama.cpp upstream and halogen is in the release notes.
-
-## Requirements
-
-- **GPU**: AMD gfx1151 (Ryzen AI Max / Max+ 395 / 390 / 385). The binaries are built for gfx1151 only.
-- **ROCm 10.0.0 runtime libraries for gfx1151** (TheRock build). Point `ROCM_LIB` at its `lib` directory; the default is `~/rocm-10.0.0/lib`.
-- **Linux with glibc ≥ 2.43, libstdc++ with GLIBCXX_3.4.32, and OpenSSL 4** (`libssl.so.4`, `libcrypto.so.4`; release 20261013 used OpenSSL 3). Built on CachyOS; a current Arch-based distro works.
-- **Enough GPU-visible memory for the model.** For the 87 GiB Flash-Next on a 128 GB machine we boot with `amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856`. Qwen4-35B-A3B Q8_0 puts ~37.5 GB on the GPU and reads its 11.5 GB n-gram table from the file.
-
-## Usage
-
-```bash
-# download biasi-rocm-gfx1151-20261205.tar.gz from Releases (check it against SHA256SUMS), then:
-tar xf biasi-rocm-gfx1151-20261205.tar.gz && cd biasi-rocm-gfx1151-20261205
-./biasi-server.sh --version
-
-# one model, OpenAI-compatible server
-./biasi-server.sh -m /path/to/model.gguf -ngl 999 -fa on -c 65536 --jinja --host 127.0.0.1 --port 8080
-
-# Qwen3.8-Flash-Next + MTP speculative decoding (as we run it daily)
-./biasi-server.sh -m /path/to/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
-  -md /path/to/mtp-Qwen3.8-Flash-Next-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 3 -ngld 99 \
-  -ngl 999 -fa on -c 262144 -b 8192 -ub 4096 --parallel 3 --kv-unified -bs --jinja \
-  --override-tensor per_layer_token_embd=CPU --host 127.0.0.1 --port 8080
-
-# router: several models, one loaded at a time (edit the paths in examples/models.ini first)
-./biasi-server.sh --models-preset examples/models.ini --models-max 1 --models-default next --host 127.0.0.1 --port 8080
-
-./biasi-bench.sh -m /path/to/model.gguf -p 4096 -n 128 -fa on -ngl 999
-```
-
-The `biasi-*.sh` wrappers set the library path and the defaults we run in production: `GGML_CUDA_BLOCKING_SYNC=1`, `LLAMA_HEAD_2STAGE=256` and `LLAMA_RS_REPLAY=1`. Override any of them in the environment.
-
-## Switches
-
-Each of these environment variables turns off one optimization:
-
-| Variable | Effect |
-|---|---|
-| `GGML_CUDA_FA_GATHER_WMMA9=0` | sparse-attention (QSA) WMMA kernel off; uses the scalar kernel |
-| `GGML_CUDA_HC_RES16=0` | f32 hyper-connection residual instead of f16 |
-| `GGML_CUDA_CONV_QKN_RAW=1` | GDN conv writes the raw q/k channels again |
-| `LLAMA_HEAD_2STAGE=0` | full LM head every token |
-| `GGML_HIP_GDN_FORM=wy` | previous Gated DeltaNet prefill path (outputs identical to release 20261009 for that part) |
-| `GGML_CUDA_MOE_DN_BM=64` | previous MoE down-projection tiles |
-| `GGML_CUDA_TOPK_QSA_TAIL=0` | QSA top-k without the padded-batch fix |
-| `LLAMA_SRV_WAIT_SLOT_MIN=0` | a re-sent request no longer waits for the slot that holds its conversation |
-
-## Files
-
-| Path | Contents |
-|---|---|
-| `bin/` | `llama-server`, `llama-bench`, `llama-perplexity` and their libraries (RUNPATH `$ORIGIN`) |
-| `biasi-server.sh`, `biasi-bench.sh`, `biasi-perplexity.sh` | the wrappers above |
-| `examples/models.ini` | the router preset we use (Flash-Next + Qwen3.6-35B + Qwen4-35B-A3B) |
-| `examples/qwen4-35b.jinja` | Qwen4's chat template with the `reasoning_effort` map (see the Qwen4 section) |
-| `BUILD.txt` | build details |
-| `LICENSE` | llama.cpp (MIT) |
-| `THIRD-PARTY-NOTICES` | notices for code derived from gufo and headbouyJB/inkling2-gufo (MIT) and for the Qwen4 template (Apache-2.0) |
-
-## License and disclaimer
-
-Biasi-ROCm is a derivative of [llama.cpp](https://github.com/ggml-org/llama.cpp), MIT License (see `LICENSE`). Some kernels derive from MIT-licensed code by the gufo contributors and headbouyJB (see `THIRD-PARTY-NOTICES`). Binaries are provided as-is, without warranty. This is not affiliated with AMD, Alibaba/Qwen, ggml.ai, halogen, gufo or strata. ROCm is not included.
+Biasi-ROCm derives from [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, see [LICENSE](LICENSE)). Some kernels derive from MIT-licensed code by the
+[gufo](https://github.com/gufo-org/gufo) contributors and headbouyJB; the package includes their notices in `THIRD-PARTY-NOTICES`. Provided as is, without warranty.
+Not affiliated with AMD, Alibaba/Qwen, ggml.ai, halogen, gufo or strata.
